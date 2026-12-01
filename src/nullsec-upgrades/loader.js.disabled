@@ -10,6 +10,9 @@ if (!isMainThread || /\.worker\.(?:c?js)$/.test(entry) ||
 const fs = require("node:fs");
 const path = require("node:path");
 const Module = require("node:module");
+const observation = require("./observation");
+const observing = observation.active;
+const observe = observation.emit;
 
 const TAG = "[Nullsec Upgrades]";
 const MOD_ROOT = __dirname;
@@ -62,30 +65,16 @@ for (const family of ORE_GRADE_FAMILIES) family.forEach((typeID) => ORE_FAMILY_B
 
 
 let verbose = false;
-let diagnosticState = null;
-let debugStartupConfig = null;
-let lastForcedTestAt = 0;
-let forcedJob = null;
-let debugNativeHooks = null;
 function diagnosticOwner() { return verbose && isWorldOwner(); }
-function activeDiagnostics() {
-  if (!diagnosticOwner()) return null;
-  if (!diagnosticState) {
-    diagnosticState = require('./diagnostics').create(config, log);
-    // Set the instance first, so mark/log cannot recurse into initialization.
-    process.stdout.write(`${TAG} Verbose diagnostics initialized in world owner (PID ${process.pid}); full report in Feature Validation.\n`);
-    diagnosticState.mark('verbose',true,'World-owner verbose diagnostics active');
-  }
-  return diagnosticState;
-}
-function log(message) { if (!diagnosticOwner()) return; activeDiagnostics(); process.stdout.write(`${TAG} ${message}\n`); }
-function warn(message) { if (!diagnosticOwner()) return; activeDiagnostics(); process.stderr.write(`${TAG} WARNING: ${message}\n`); }
+function log(message) { if (diagnosticOwner()) process.stdout.write(`${TAG} ${message}\n`); }
+function warn(message) { if (diagnosticOwner()) process.stderr.write(`${TAG} WARNING: ${message}\n`); }
 
 function valid(v,min,max,fallback) { return typeof v === "number" && Number.isFinite(v) && v>=min && v<=max && Math.abs(v*100-Math.round(v*100))<1e-6 ? v : fallback; }
 function readConfig() {
   const config = {
-    reset: false, escalations: false, tierMix: false,
-    indexProgression:false,indexMultiplier:1,indexDecay:false,indexDecayRate:1,
+    reset: false, escalations: false, tierMix: false, forceStrategicIndex: false,
+    indexMultiplier:1,militaryMultiplier:1,
+    mercoxitHours:12,mercoxitMax:3,
     multipliers: { 1: 1, 2: 1, 3: 1 },
     chances: { ...CHANCE_DEFAULTS },
     anyMultiplier: false, instantRespawn: false, respawnMinutes: { ...RESPAWN_DEFAULTS },
@@ -101,22 +90,19 @@ function readConfig() {
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return config;
   verbose = parsed.verboseLogging === true;
-  if (verbose) debugStartupConfig = parsed;
   config.commands = parsed.commands === true;
+  config.forceStrategicIndex = parsed.forceStrategicIndex === true;
   config.indexPoints = parsed.indexPoints === true;
   config.indexEscalation = config.indexPoints && parsed.indexEscalation === true;
   config.indexResources = config.indexPoints && parsed.indexResources === true;
-  config.indexProgression=parsed.industrialIndexProgression===true;
   config.indexMultiplier=valid(parsed.industrialIndexMultiplier,0,100,1);
-  config.indexDecay=parsed.industrialIndexDecay===true;
-  config.indexDecayRate=valid(parsed.industrialIndexDecayRate,0,100,1);
-  config.mercoxit = parsed.mercoxitSites === true;
+  config.militaryMultiplier=valid(parsed.militaryIndexMultiplier,0,100,1);
   config.mercoxitHours = Number.isSafeInteger(parsed.mercoxitRespawnHours) && parsed.mercoxitRespawnHours >= 0 && parsed.mercoxitRespawnHours <= Math.floor(Number.MAX_SAFE_INTEGER/3600000) ? parsed.mercoxitRespawnHours : 12;
   config.mercoxitMax = Number.isSafeInteger(parsed.mercoxitMaxQueued) && parsed.mercoxitMaxQueued >= 0 && parsed.mercoxitMaxQueued < Number.MAX_SAFE_INTEGER ? parsed.mercoxitMaxQueued : 3;
   config.automaticPlanetaryResources = parsed.automaticPlanetaryResources === true;
   config.instantRespawn = parsed.instantSiteRespawn === true;
   for (const tier of [1, 2, 3]) config.respawnMinutes[tier] = valid(parsed[`respawnMinutesArray${tier}`], 0, 525600, RESPAWN_DEFAULTS[tier]);
-  config.strictMiningSiteSize = parsed.strictMiningSiteSize === true;
+  // Mineral and size restrictions are native in 261130.2; legacy keys are ignored.
   config.arrayMix = parsed.arrayDistribution === true;
   config.randomMix = parsed.tierRandomness !== false;
   config.weights = [4,3,2,1].map((n,i) => valid(parsed['tier'+n],0,100,[50,30,15,5][i]));
@@ -155,12 +141,7 @@ const config = readConfig();
 config.verbose = verbose;
 let targetVersion;
 try { targetVersion = JSON.parse(fs.readFileSync(path.join(EVEJS_ROOT, 'config', 'version.json'), 'utf8')).evejsVersion; } catch (_) {}
-if (targetVersion !== '261126.2') { warn('Unsupported EveJS version; loader not activated. Expected 261126.2.'); return; }
-const diagnostics = Object.freeze({
-  mark(...args) { if (diagnosticOwner()) activeDiagnostics().mark(...args); },
-  snapshot() { return activeDiagnostics()?.snapshot() || []; },
-  report() { return activeDiagnostics()?.report() || 'Diagnostics disabled (Verbose Logging OFF or non-world process).'; }
-});
+if (targetVersion !== '261130.2') { warn('Unsupported EveJS version; loader not activated. Expected 261130.2.'); return; }
 const toInt = (value, fallback = 0) => {
   const number = Number(value);
   return Number.isFinite(number) ? Math.trunc(number) : fallback;
@@ -172,7 +153,7 @@ function sovHubOf(instance) {
 }
 
 function isProspectingSite(instance) {
-  if (!instance || instance.siteOrigin !== "sov_hub" || sovHubOf(instance)?.nullsecMercoxit === true) return false;
+  if (!instance || instance.siteOrigin !== "sov_hub" || (sovHubOf(instance)?.nullsecMercoxit === true || !!sovHubOf(instance)?.mercoxitRole)) return false;
   const hub = sovHubOf(instance);
   if (hub && String(hub.upgradeCategory || "").toLowerCase() === "prospecting") return true;
   const family = (instance.metadata && instance.metadata.spawnFamilyKey) ||
@@ -258,14 +239,12 @@ function gradePlanFor(siteID, rows, instance) {
   }
   if (gradePlanCache.size > 2000) gradePlanCache.clear();
   gradePlanCache.set(key, plan);
-  if (verbose) {
-  const sharesOK = Math.abs(TIER_MIX.reduce((n,t)=>n+t.share,0)-1)<1e-6;
-  for(const feature of ["tierDistribution","arrayDistribution","tierRandomness"]) diagnostics.mark(feature,sharesOK ? null : false,"Grade plan shares checked; actual rock volumes awaiting independent verification");
-  }
+  if (observing()) observe("ore.tierPlan", {instanceID:instance.instanceID, systemID:instance.solarSystemID, tier:prospectingTier(instance), targets:TIER_MIX, rows:rows.map((r,i)=>({row:i,typeID:r?.typeID||r?.oreTypeID,quantity:r?.quantity??r?.remainingQuantity??r?.quantityPerRock,count:r?.count,grade:plan.get(i)})), totalM3:total, assignedM3:[...assigned]});
   return plan;
 }
 
 const internals = {
+  observing, observe,
   rocks: null, // buildMiningRockEntities, handed over by the patched site service
   itemByTypeID: null, // resolveItemByTypeID, handed over by the patched site service
   pickOreType(instance, populationHints, rowIndex, original) {
@@ -287,40 +266,16 @@ const internals = {
     if (!Number.isFinite(base) || base <= 0) return quantity;
     const scaled = Math.max(1, Math.round(base * multiplier));
     const result = Math.min(scaled, Number.MAX_SAFE_INTEGER);
-    if (verbose) diagnostics.mark("oreScaling", Number.isSafeInteger(result) && result > 0 ? null : false, "Generated quantity arithmetic checked; live rock totals not checked");
+
     return result;
   },
 };
 // Called from the patched ore quantity line.
 globalThis.__nullsecUpgrades = internals;
 
-// Strict sizes: the bundled client content calls medium deposits simply "<ore> Deposit".
-// Match complete names, not substring ranks, so no wrong-size fallback is possible.
-function patchStrictProspectingSizes(source) {
-  const filterAnchor = '    .sort((left, right) => {\n      const leftName = normalizeLowerText(left && (left.resolvedName || left.name), "");';
-  const functionStart = source.indexOf('function listProspectingOreTemplates(mineral, tier) {');
-  const functionEnd = source.indexOf('\nfunction getStargateAdjacency()', functionStart);
-  if (functionStart < 0 || functionEnd < 0) throw new Error('Strict mining size: unsupported prospecting selector');
-  const section = source.slice(functionStart, functionEnd);
-  if (section.split(filterAnchor).length !== 2) throw new Error('Strict mining size: selector anchor mismatch');
-  const filter = `    .filter((template) => {
-      const name = normalizeLowerText(template && (template.resolvedName || template.name), "");
-      const level = toInt(tier, 0);
-      return oreNames.some((oreName) => {
-        const ore = normalizeLowerText(oreName, "");
-        if (level === 1) return name === "small " + ore + " deposit";
-        if (level === 2) return [ore + " deposit", "medium " + ore + " deposit", "average " + ore + " deposit"].includes(name);
-        if (level === 3) return name === "large " + ore + " deposit";
-        return false;
-      });
-    })
-`;
-  let patched = source.slice(0, functionStart) + section.replace(filterAnchor, filter + filterAnchor) + source.slice(functionEnd);
-
-  return patched;
-}
-
 // Use the native persistent lifecycle deadline and scheduler, not a new polling loop.
+internals.isObservedOre = instance => isProspectingSite(instance) || instance?.siteOrigin === ESCALATION_ORIGIN;
+internals.oreUnitVolume = unitVolumeOf;
 internals.isStandardProspecting = instance => instance?.siteOrigin === "sov_hub" && isProspectingSite(instance);
 internals.respawnDelay = (instance, original) => {
   if (!internals.isStandardProspecting(instance)) return original;
@@ -330,7 +285,7 @@ internals.respawnDelay = (instance, original) => {
 
 // Natural system resources replace (never add to) physical local production.
 const naturalResourceCache = new WeakMap();
-const indexBenefits = require('./index-benefits').create(config,log,warn,diagnostics);
+const indexBenefits = require('./index-benefits').create(config,log,warn,observation);
 internals.virtualResourcesEnabled = () => config.automaticPlanetaryResources === true;
 internals.boostResources = indexBenefits.boostResources;
 internals.getIndexPoints = indexBenefits.getIndexPoints;
@@ -349,8 +304,8 @@ internals.naturalResources = (snapshot, systemID) => {
   }
   const result = Object.freeze({ power, workforce });
   cache.set(systemID, result);
-  if (verbose) diagnostics.mark("planetaryResources",Number.isFinite(power)&&Number.isFinite(workforce)&&power>=0&&workforce>=0?null:false,"Natural resource totals calculated; native final accounting not independently checked");
-  if (verbose) log(`Automatic planetary resources: system ${systemID}, power ${power}, workforce ${workforce}.`);
+  if (observing()) observe("resources.natural", {systemID,starPower:Number(star?.power)||0,planets:[...new Set(snapshot.planetsBySolarSystemID.get(systemID))].map(id=>{const planet=snapshot.planetDefinitionsByPlanetID.get(id);return {id,power:Number(planet?.power)||0,workforce:Number(planet?.workforce)||0};}),result});
+
   return result;
 };
 function patchPlanetaryResources(source) {
@@ -365,7 +320,9 @@ function patchPlanetaryResources(source) {
   let virtual = null;
   try { if(globalThis.__nullsecUpgrades.virtualResourcesEnabled()) virtual = globalThis.__nullsecUpgrades.naturalResources(stateCache.staticSnapshot, solarSystemID); } catch (_) {}
   if (virtual) virtual = {power:virtual.power, workforce:Math.max(0,virtual.workforce-(stateCache.nullsecDenSiphons?.get(solarSystemID)||0))};
-  return globalThis.__nullsecUpgrades.boostResources(solarSystemID, virtual || local);` + source.slice(end);
+  const result = globalThis.__nullsecUpgrades.boostResources(solarSystemID, virtual || local);
+  if (globalThis.__nullsecUpgrades.observing()) globalThis.__nullsecUpgrades.observe("resources.local", {systemID:solarSystemID,native:local,virtual,result});
+  return result;` + source.slice(end);
   if (config.automaticPlanetaryResources) patched = patched.replace(denAnchor,denAnchor+`
     if (denSiphon > 0) {
       const natural = Number(staticSnapshot.planetDefinitionsByPlanetID.get(normalizedSkyhook.planetID)?.workforce)||0;
@@ -373,23 +330,11 @@ function patchPlanetaryResources(source) {
       nextCache.nullsecDenSiphons ||= new Map();
       nextCache.nullsecDenSiphons.set(normalizedSkyhook.solarSystemID,(nextCache.nullsecDenSiphons.get(normalizedSkyhook.solarSystemID)||0)+deduction);
     }`);
-  if(verbose) patched += `
-;globalThis.__nullsecUpgrades.debugResourceSnapshot = function(systemID) {
-    if(!cache) return null;
-    const hub=[...cache.hubsByID.values()].find(h=>h.solarSystemID===systemID);
-    if(!hub)return null;
-    const resources=cache.hubSnapshotsByID.get(hub.hubID)?.resources;
-    if(!resources)return null;
-    const ss=cache.staticSnapshot, star=ss.starConfigurationsBySolarSystemID.get(systemID), ids=ss.planetsBySolarSystemID.get(systemID);
-    const harvested=cache.localHarvestBySolarSystemID.get(systemID);
-    let power=Number(harvested?.power)||Number(star?.power)||0, workforce=Number(harvested?.workforce)||0;
-    if(globalThis.__nullsecUpgrades.virtualResourcesEnabled() && ids && star){
-      power=Number(star.power)||0;workforce=0;
-      for(const id of new Set(ids)){const planet=ss.planetDefinitionsByPlanetID.get(id);if(!planet)return null;power+=Number(planet.power)||0;workforce+=Number(planet.workforce)||0;}
-      workforce=Math.max(0,workforce-(cache.nullsecDenSiphons?.get(systemID)||0));
-    }
-    return {power,workforce,transfer:getHubTransferDelta(hub,cache),actual:resources};
-  };`;
+  const transferAnchor = "  const workforceTransferDelta = getHubTransferDelta(hubRecord, stateCache);";
+  if (patched.split(transferAnchor).length !== 2) throw Error("Native transfer anchor mismatch");
+  const finalAnchor = "  return {\n    // The client starts its priority simulation";
+  if (patched.split(finalAnchor).length !== 2) throw Error("Native resource result anchor mismatch");
+  patched = patched.replace(finalAnchor, `  if (globalThis.__nullsecUpgrades.observing()) globalThis.__nullsecUpgrades.observe("resources.final", {systemID:hubRecord.solarSystemID,hubID:hubRecord.hubID,powerLocalHarvest,workforceLocalHarvest,workforceTransferDelta,imports:stateCache.workforceNetwork.importsByHubID.get(hubRecord.hubID)||[],exports:stateCache.workforceNetwork.exportsByHubID.get(hubRecord.hubID)?.reserved||0,workforceAvailable,powerAllocated,workforceAllocated,totalPowerAvailable,totalWorkforceAvailable});\n` + finalAnchor);
   return patched;
 }
 
@@ -419,8 +364,8 @@ const ORE_TYPE_PATTERN = /const oreTypeID = resolveMiningRockTypeID\(rock, insta
   const originalCompile = Module.prototype._compile;
   let lifecyclePending = true;
   let firstSpawnPending = true;
-  let mercoxitPending = config.mercoxit === true;
-  let strictPending = config.strictMiningSiteSize === true;
+  let mercoxitPending = true;
+  let indexPolicyPending = true;
   let orePending = true;
   let resourcesPending = config.automaticPlanetaryResources === true || config.indexResources === true;
   Module.prototype._compile = function patchedCompile(content, filename) {
@@ -429,48 +374,53 @@ const ORE_TYPE_PATTERN = /const oreTypeID = resolveMiningRockTypeID\(rock, insta
     if(firstSpawnPending && normalized.endsWith('/services/dungeon/dungeonSiteSpawnPolicy.js')) {
       firstSpawnPending=false;
       try {const candidate=patchFirstSpawnWait(content);if(!validSource(candidate,filename))throw Error('Invalid first spawn transform');content=candidate;log('Prospecting first-spawn policy installed.');}
-      catch(e){if(verbose)diagnostics.mark('initialSpawn',false,'Native first-spawn transform rejected');warn(e.message);}
+      catch(e){warn(e.message);}
     }
     if (resourcesPending && normalized.endsWith("/services/sovereignty/sovModernState.js")) {
       resourcesPending = false;
       try {
         const candidate = patchPlanetaryResources(content);
         if (validSource(candidate, filename)) { content = candidate; log("Automatic planetary resources hook installed."); } else throw new Error("Resource transform syntax invalid");
-      } catch (error) { if(verbose){diagnostics.mark("planetaryResources",false,"Native resource hook rejected");diagnostics.mark("indexResources",false,"Native resource hook rejected");} warn(`Automatic planetary resources skipped: ${error.message}`); }
+      } catch (error) {  warn(`Automatic planetary resources skipped: ${error.message}`); }
     }
     if (lifecyclePending && normalized.endsWith("/services/dungeon/dungeonUniverseRuntime.js")) {
       lifecyclePending=false;
-      try { const candidate=patchIndependentReplacement(content); if(validSource(candidate,filename)){content=candidate;lifecyclePlanReady=true;log('Independent replacement plan installed.');}else throw new Error('Replacement transform syntax invalid'); }catch(e){if(verbose){diagnostics.mark('respawn',false,'Independent replacement hook rejected');diagnostics.mark('instantRespawn',false,'Independent replacement hook rejected');}warn(`Independent replacement skipped: ${e.message}`);}
+      try { const candidate=patchIndependentReplacement(content); if(validSource(candidate,filename)){content=candidate;lifecyclePlanReady=true;log('Independent replacement plan installed.');}else throw new Error('Replacement transform syntax invalid'); }catch(e){warn(`Independent replacement skipped: ${e.message}`);}
     }
     if (mercoxitPending && normalized.endsWith("/services/dungeon/dungeonUniverseRuntime.js")) {
       mercoxitPending=false;
-      try { const candidate=patchMercoxit(content.replace(/\r\n/g,"\n")); if(validSource(candidate,filename)){content=candidate;log("Mercoxit hook installed.");}else throw new Error("Mercoxit transform syntax invalid"); } catch(e){if(verbose)diagnostics.mark("mercoxit",false,"Native Mercoxit hook rejected");warn(`Mercoxit hook skipped: ${e.message}`);}
+      try { const candidate=patchMercoxit(content.replace(/\r\n/g,"\n")); if(validSource(candidate,filename)){content=candidate;log("Mercoxit hook installed.");}else throw new Error("Mercoxit transform syntax invalid"); } catch(e){warn(`Mercoxit hook skipped: ${e.message}`);throw e;}
     }
-    if (strictPending && normalized.endsWith("/services/dungeon/dungeonUniverseRuntime.js")) {
-      try { const candidate = patchStrictProspectingSizes(content.replace(/\r\n/g, "\n")); if (validSource(candidate, filename)) { content = candidate; log("Strict mining site size active."); }else throw new Error("Strict-size transform syntax invalid"); } catch (error) { if(verbose)diagnostics.mark("strictSize",false,"Native strict-size hook rejected");warn(`Strict size patch skipped: ${error.message}`); }
-      strictPending = false;
+    if (indexPolicyPending && normalized.endsWith("/services/sovereignty/sovIndexActivity.js")) {
+      indexPolicyPending=false;
+      // Fail closed if a requested gain multiplier cannot be applied.
+      const candidate=require('./native-index-policy').patchNativeIndexPolicy(content,config);
+      if(!validSource(candidate,filename)) throw new Error('Nullsec native index policy syntax invalid');
+      content=candidate;
+      log('Independent native index gain multipliers installed.');
     }
     if (typeof filename === "string" &&
         normalized.endsWith("/services/dungeon/dungeonUniverseSiteService.js")) {
       let patched = content, visibilityCandidate = false;
-      try { const candidate=patchLogicalVisibility(patched);if(validSource(candidate,filename)){patched=candidate;visibilityCandidate=true;log('Occupied grid visibility hook installed.');}else throw new Error('Visibility transform syntax invalid');}catch(e){if(verbose){diagnostics.mark("respawn",false,"Native visibility hook rejected");diagnostics.mark("instantRespawn",false,"Native visibility hook rejected");}warn(`Logical visibility hook skipped: ${e.message}`);}
+      try { const candidate=patchLogicalVisibility(patched);if(validSource(candidate,filename)){patched=candidate;visibilityCandidate=true;log('Occupied grid visibility hook installed.');}else throw new Error('Visibility transform syntax invalid');}catch(e){warn(`Logical visibility hook skipped: ${e.message}`);}
 
-      if (config.anyMultiplier) {
+      if (config.anyMultiplier || config.tierMix) {
         let matches = 0;
         const next = patched.replace(QUANTITY_PATTERN, (_whole, exact, normal) => {
           matches += 1;
-          return "const quantity = globalThis.__nullsecUpgrades.scaleQuantity(instance, " +
-            `exactClientContent ? ${exact} : ${normal});`;
+          return `const nullsecOriginalQuantity = exactClientContent ? ${exact} : ${normal};
+      const quantity = globalThis.__nullsecUpgrades.scaleQuantity(instance, nullsecOriginalQuantity);
+      if (globalThis.__nullsecUpgrades.observing() && globalThis.__nullsecUpgrades.isObservedOre(instance)) globalThis.__nullsecUpgrades.observe("ore.row", {instanceID:instance.instanceID,systemID:instance.solarSystemID,row:rockRowIndex,count,originalQuantity:nullsecOriginalQuantity,quantity,originalTypeID:${config.tierMix ? "nullsecOriginalTypeID" : "oreTypeID"},typeID:oreTypeID,unitVolume:globalThis.__nullsecUpgrades.oreUnitVolume(oreTypeID)});`;
         });
         if (matches > 0) {
           patched = next;
           log(`Ore multipliers active: Array 1 x${config.multipliers[1]}, Array 2 x${config.multipliers[2]}, Array 3 x${config.multipliers[3]} (${matches} ore quantity site(s) patched).`);
         } else {
-          if(verbose)diagnostics.mark("oreScaling",false,"Native ore quantity anchor not found");
+          
           warn("Could not find the ore quantity code in this EveJS version; the Prospecting Array multipliers are NOT active.");
         }
       } else {
-        if(verbose && config.oreScaling)diagnostics.mark("oreScaling",true,"Configured multipliers are all 1; native quantities retained");
+
         log("All Prospecting Array multipliers are 1: ore volumes unchanged.");
       }
 
@@ -478,61 +428,30 @@ const ORE_TYPE_PATTERN = /const oreTypeID = resolveMiningRockTypeID\(rock, insta
         let tierMatches = 0;
         const withTiers = patched.replace(ORE_TYPE_PATTERN, () => {
           tierMatches += 1;
-          return "const oreTypeID = globalThis.__nullsecUpgrades.pickOreType(instance, populationHints, " +
-            "rockRowIndex, resolveMiningRockTypeID(rock, instance));";
+          return "const nullsecOriginalTypeID = resolveMiningRockTypeID(rock, instance); const oreTypeID = globalThis.__nullsecUpgrades.pickOreType(instance, populationHints, rockRowIndex, nullsecOriginalTypeID);";
         });
         if (tierMatches > 0) {
           patched = withTiers;
           log("Mining site tier distribution active for Prospecting Array sites: 50% tier IV, 30% tier III, 15% tier II, 5% tier I.");
         } else {
-          if(verbose)for(const feature of ["tierDistribution","arrayDistribution","tierRandomness"])diagnostics.mark(feature,false,"Native ore type anchor not found");
+
           warn("Could not find the ore type code in this EveJS version; Mining site tier distribution is NOT active.");
         }
       }
 
       let appended = "";
-      if (config.tierMix) {
+      if (config.tierMix || config.anyMultiplier) {
         if (/\bresolveItemByTypeID\b/.test(patched)) appended += "\n;globalThis.__nullsecUpgrades.itemByTypeID = resolveItemByTypeID;";
         else warn("Could not find the item lookup in this EveJS version; Mining site tier distribution will weigh rocks by quantity instead of m3.");
       }
-      if (verbose) {
-        // Compare two executions of the same native descriptor generator, one with mod transformations omitted.
-        const begin=patched.indexOf('function listMiningObjectiveRockDescriptors(instance, populationHints) {');
-        const end=patched.indexOf('\n// A captured object',begin);
-        if(begin>=0&&end>begin){
-          let section=patched.slice(begin,end).replace('function listMiningObjectiveRockDescriptors(instance, populationHints) {','function listMiningObjectiveRockDescriptors(instance, populationHints, nullsecNativeBaseline = false) {');
-          section=section.replace('globalThis.__nullsecUpgrades.pickOreType(instance, populationHints, rockRowIndex, resolveMiningRockTypeID(rock, instance))','(nullsecNativeBaseline ? resolveMiningRockTypeID(rock, instance) : globalThis.__nullsecUpgrades.pickOreType(instance, populationHints, rockRowIndex, resolveMiningRockTypeID(rock, instance)))');
-          section=section.replace(/globalThis\.__nullsecUpgrades\.scaleQuantity\(instance, (exactClientContent \? [^;]+)\);/, '($1);');
-          // Preserve original scaled expression on normal calls.
-          const orig=patched.slice(begin,end).match(/globalThis\.__nullsecUpgrades\.scaleQuantity\(instance, (exactClientContent \? [^;]+)\);/);
-          if(orig) section=section.replace('const quantity = ('+orig[1]+');','const quantity = nullsecNativeBaseline ? ('+orig[1]+') : globalThis.__nullsecUpgrades.scaleQuantity(instance, '+orig[1]+');');
-          patched=patched.slice(0,begin)+section+patched.slice(end);
-          appended += '\n;globalThis.__nullsecUpgrades.debugRockDescriptors = listMiningObjectiveRockDescriptors;globalThis.__nullsecUpgrades.itemByTypeID = resolveItemByTypeID;';
-        }
-      }
       if (appended) patched += appended + "\n";
       if (validSource(patched, filename)) {content = patched;visibilityPatchReady=visibilityCandidate;}
-      else if(verbose)for(const feature of ['respawn','instantRespawn','oreScaling','tierDistribution','arrayDistribution','tierRandomness'])diagnostics.mark(feature,false,'Native site service transform failed syntax validation');
+
+      else warn("Native site service transform failed syntax validation");
       orePending = false;
     }
-    if (!firstSpawnPending && !lifecyclePending && !strictPending && !orePending && !mercoxitPending && !resourcesPending && Module.prototype._compile === patchedCompile) Module.prototype._compile = originalCompile;
+    if (!firstSpawnPending && !lifecyclePending && !indexPolicyPending && !orePending && !mercoxitPending && !resourcesPending && Module.prototype._compile === patchedCompile) Module.prototype._compile = originalCompile;
     const compiled=originalCompile.call(this, content, filename);
-    if(diagnosticOwner()) {
-      debugNativeHooks ||= new Map();
-      if(normalized.endsWith('/services/dungeon/dungeonSiteSpawnPolicy.js')) {
-        debugNativeHooks.set('initialSpawn',content.includes('if (tier && ('));
-      }else if(normalized.endsWith('/services/dungeon/dungeonUniverseRuntime.js')) {
-        debugNativeHooks.set('replacement',content.includes('globalThis.__nullsecUpgrades.planProspectingSlot('));
-        debugNativeHooks.set('mercoxit',content.includes('globalThis.__nullsecUpgrades.mercoxitDefinition('));
-        debugNativeHooks.set('strictSize',content.includes('if (level === 1) return name === "small "'));
-      }else if(normalized.endsWith('/services/dungeon/dungeonUniverseSiteService.js')) {
-        debugNativeHooks.set('visibility',content.includes('globalThis.__nullsecUpgrades.hideDepletedRoot(next)'));
-        debugNativeHooks.set('oreScaling',(content.match(/__nullsecUpgrades\.scaleQuantity\(instance/g)||[]).length===2);
-        debugNativeHooks.set('tierDistribution',(content.match(/__nullsecUpgrades\.pickOreType\(instance/g)||[]).length===2 && typeof internals.itemByTypeID==='function');
-      }else if(normalized.endsWith('/services/sovereignty/sovModernState.js')) {
-        debugNativeHooks.set('resources',content.includes('globalThis.__nullsecUpgrades.boostResources(solarSystemID, virtual || local)'));
-      }
-    }
     return compiled;
   };
 }
@@ -588,6 +507,34 @@ function topGradeTypeID(typeID) {
   return TOP_GRADE_BY_ORE.get(original) || original;
 }
 
+// Visual-only dressing for newly created Interstitial Ore Deposits.
+// Native content packs contain these type IDs; their exact retail appearance
+// and size must be confirmed in the client. Keep ore placement unchanged.
+function withEscalationScenery(hints) {
+  const props = Array.isArray(hints.environmentProps) ? hints.environmentProps : [];
+  // Never overwrite an authored environment supplied by a newer content pack.
+  if (props.length) return hints;
+  const scenery = [];
+  const add = (key, typeID, label, x, y, z, rotation = [0, 0, 0]) => {
+    scenery.push({ key: `nullsec-visual-${key}`, exact: true, typeID, label,
+      roomKey: "room:entry", positionOffset: { x, y, z }, dunRotation: rotation,
+      staticVisibilityScope: "bubble", suppressSlimName: true,
+      suppressSlimGraphicID: false, destinyForceFree: true, destinyBallMode: "STOP" });
+  };
+  add("outer-cloud", 84835, "VDB_Cloud_CelestialPlane_01_TealOrangeMulti", 0, 0, 0);
+  add("dust", 64716, "ParticleCloud 30km 01a", 0, 0, 0);
+  add("thunder", 64427, "Particle Cloud Thunder Large 01c", 32000, -14000, 18000);
+  // Six peripheral shard clusters. Angles are approximate visual authoring,
+  // not captured retail dungeon rotations.
+  for (const [i, x, y, z, yaw, pitch] of [
+    [0, 26000, 6000, 0, 0, 12], [1, -25000, -4000, 5000, 180, -9],
+    [2, 0, 10000, 27000, 90, 20], [3, 4000, -9000, -26000, 270, -20],
+    [4, 15000, 23000, -12000, 320, 50], [5, -13000, -23000, 12000, 140, -50],
+  ]) add(`shards-${i}`, 61923, "Non Interactable Sharded Rock", x, y, z, [yaw, pitch, 0]);
+  return { ...hints, environmentProps: scenery,
+    exactContentCaps: { ...(hints.exactContentCaps || {}), environmentProps: scenery.length } };
+}
+
 function withTopGradeOre(populationHints) {
   const hints = JSON.parse(JSON.stringify(populationHints || {}));
   if (Array.isArray(hints.miningRocks)) {
@@ -633,15 +580,20 @@ function describeSite(created) {
 }
 
 function notifyEscalation(created, recipients) {
-  if (!recipients.length) return;
-  let chatHub = null;
-  try { chatHub = require(path.join(getUniverseRuntime().__dir, "..", "chat", "chatHub")); } catch (_) { /* no chat */ }
-  if (!chatHub || typeof chatHub.sendSystemMessage !== "function") return;
+  if (!created?.instanceID || !recipients.length) return;
   const { systemName, siteName } = describeSite(created);
   const message = `Mining escalation! ${siteName} has appeared in ${systemName}. ` +
-    `Expires ${new Date(Date.now()+ESCALATION_LIFETIME_MS).toISOString()}. Check your probe scanner or Journal.`;
+    `Expires ${new Date(Number(created.timers?.expiresAtMs) || Date.now()+ESCALATION_LIFETIME_MS).toISOString()}. Check your probe scanner or Journal.`;
+  const seen = new Set();
   for (const session of recipients) {
-    try { chatHub.sendSystemMessage(session, message); } catch (_) { /* never break the caller */ }
+    const id = toInt(session.characterID || session.charid, 0);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    try {
+      const {buildDict} = require(path.join(SERVER_SERVICES, '_shared', 'serviceHelpers'));
+      session.sendNotification('OnRemoteMessage', 'clientID', ['CustomNotify', buildDict([['notify',{type:'wstring',value:message}]])]);
+      if (observing()) observe('notification.dispatch', {instanceID:created.instanceID,systemID:created.solarSystemID,characterID:id,channel:'OnRemoteMessage',dispatched:true});
+    } catch (error) { const fallback = tellSession(session, message); if (observing()) observe('notification.dispatch', {instanceID:created.instanceID,systemID:created.solarSystemID,characterID:id,channel:'OnRemoteMessage',dispatched:false,error:String(error?.message||error),fallbackDispatched:fallback}); }
   }
 }
 
@@ -654,6 +606,7 @@ function spawnEscalation(parent, extraSession = null) {
   const characterIDs = [...new Set(recipients.map((session) => toInt(session.characterID || session.charid, 0)).filter((id) => id > 0))];
   const built = buildEscalationSite(getDungeonRuntime(), getUniverseRuntime(), parent, Date.now(), characterIDs);
   const created = createEscalationInstance(getUniverseRuntime(), built);
+  if (observing()) observe("escalation.created", {instanceID:created?.instanceID,systemID,parentInstanceID:parent.instanceID,forced:!!extraSession,expiresAtMs:created?.timers?.expiresAtMs,environmentProps:built.options.spawnState.populationHints.environmentProps,characterIDs});
   notifyEscalation(created, recipients);
   return created;
 }
@@ -792,7 +745,12 @@ function patchIndependentReplacement(source){
 function patchLogicalVisibility(source){
   const a='if (["tale-slot", "tale-final"].includes(previous.metadata?.incursionAdmission?.placement)) {';
   if(source.split(a).length!==2)throw new Error('native occupied root visibility anchor mismatch');
-  return source.replace(a,'if (["tale-slot", "tale-final"].includes(previous.metadata?.incursionAdmission?.placement) || (next && globalThis.__nullsecUpgrades.hideDepletedRoot(next))) {');
+  const removal = 'removeSceneEntity(previousScene, previousSiteID, { broadcast: true, instanceID: previousInstanceIdentity });';
+  const tracker = 'notifyTrackerDelta(previousSystemID, teardownEntry.siteKind, { scene: previousScene, refresh: false });';
+  const start = source.indexOf(a), end = source.indexOf(tracker,start);
+  if (start < 0 || end < 0 || !source.slice(start,end).includes(removal)) throw Error('Native beacon removal anchor mismatch');
+  const section = source.slice(start,end+tracker.length).replace(a,'if (["tale-slot", "tale-final"].includes(previous.metadata?.incursionAdmission?.placement) || (next && globalThis.__nullsecUpgrades.hideDepletedRoot(next))) {').replace(removal,'const nullsecRemoved = '+removal).replace(tracker,tracker+'\n          if (globalThis.__nullsecUpgrades.observing() && next && globalThis.__nullsecUpgrades.hideDepletedRoot(next)) globalThis.__nullsecUpgrades.observe("beacon.removal", {systemID:previousSystemID,siteID:previousSiteID,instanceID:previousInstanceIdentity,removed:nullsecRemoved,trackerDeltaInvoked:true});');
+  return source.slice(0,start)+section+source.slice(end+tracker.length);
 }
 function upgradeKey(site) {
   if (!isProspectingSite(site)) return null;
@@ -817,8 +775,11 @@ function armDeadlines() {
 }
 function setDeadline(kind,key,at){const id=kind+':'+key;if(at>0) deadlines.set(id,{at,system:Number(key.split(':')[0])});else deadlines.delete(id);armDeadlines();}
 function mercoxitKey(hub) { return `${hub.sourceSystemID}:${hub.upgradeTypeID}`; }
-function isMercoxitSite(site) { return sovHubOf(site)?.nullsecMercoxit === true; }
-function mercoxitWake(key,deadline){setDeadline('mercoxit',key,config.mercoxit?deadline:0);}
+function isManagedMercoxitHub(hub) {
+  return Number(hub?.upgradeTier) === 3 && (hub.mercoxitRole === "guaranteed" || (hub.nullsecMercoxit === true && !hub.mercoxitRole));
+}
+function isMercoxitSite(site) { return site?.siteOrigin === "sov_hub" && isManagedMercoxitHub(sovHubOf(site)); }
+function mercoxitWake(key,deadline){setDeadline('mercoxit',key,deadline);}
 function mercoxitAdvance(row, now, active) {
   const interval = config.mercoxitHours * 3600000;
   const cap = config.mercoxitMax + (active ? 0 : 1);
@@ -833,7 +794,7 @@ function mercoxitAdvance(row, now, active) {
   }
 }
 function mercoxitPlan(hub, now, active) {
-  if (!config.mercoxit || !hub.upgradeTypeID) return null;
+  if (!hub.upgradeTypeID) return null;
   const key = mercoxitKey(hub);
   const state = loadState();
   let row = state.mercoxit?.[key];
@@ -845,42 +806,46 @@ function mercoxitPlan(hub, now, active) {
   }
   const next={...row}; mercoxitAdvance(next,now,active);
   if (!state.mercoxit?.[key] || JSON.stringify(next)!==JSON.stringify(row)) mutateState(s=>{ (s.mercoxit ||= {})[key]=next; });
+  if (observing()) observe("mercoxit.plan", {key,now,active,intervalHours:config.mercoxitHours,maxQueued:config.mercoxitMax,before:row,after:next});
   mercoxitWake(key,next.deadline);
   return active || next.ready>0 ? next : null;
 }
-internals.mercoxitEnabled = () => config.mercoxit === true;
-internals.mercoxitDefinition = (hub, now, build, template) => {
-  if (!config.mercoxit || !template || hub.upgradeTier!==3) return null;
+// Native eligibility and template selection have already succeeded before this planner runs.
+// It only supplies timing and slot identity; the original native builder creates the site.
+internals.suppressMercoxitRotation = isMercoxitSite;
+internals.planNativeMercoxit = (hub, now, nativeSlot, nativeRotation, claimed, siteID, placement) => {
+  if (!isManagedMercoxitHub(hub)) return {slot:nativeSlot,rotation:nativeRotation};
   try {
-    const marked={...hub,nullsecMercoxit:true};
-    const active=getDungeonRuntime().listInstancesBySystem(hub.sourceSystemID,{full:true}).find(s=>isMercoxitSite(s)&&mercoxitKey(sovHubOf(s))===mercoxitKey(hub)&&['active','seeded','paused'].includes(s.lifecycleState));
-    const row=mercoxitPlan(marked,now,!!active);
+    const system=hub.sourceSystemID,key=mercoxitKey(hub);
+    const rows=getDungeonRuntime().listInstancesBySystem(system,{full:true});
+    const active=rows.find(s=>isMercoxitSite(s)&&mercoxitKey(sovHubOf(s))===key&&Number(sovHubOf(s)?.sourceHubID)===Number(hub.sourceHubID)&&['active','seeded','paused'].includes(s.lifecycleState));
+    const row=mercoxitPlan(hub,now,!!active);
     if (!row) return null;
-    const system=hub.sourceSystemID,key=mercoxitKey(hub),rotation=active?Number(active.metadata?.rotationIndex||0):row.rotation;
-    let slot=active?Number(active.metadata?.slotIndex):row.slot;
-    if(!active && logicalReady()) {
-      const rows=getDungeonRuntime().listInstancesBySystem(system);
-      const reserved=new Set(Object.entries(loadState().mercoxit||{}).filter(([k])=>k!==key&&k.startsWith(`${system}:`)).map(([,v])=>v.slot));
-      const helper=universeHelpers(getUniverseRuntime());
-      slot=selectFreeSlot({rows,system,preferred:row.slot,first:100,last:499,rotation,claimed:reserved,siteID:helper.buildUniverseSiteID,placement:helper.buildUniverseSitePlacement});
-      if(slot===null)return null;
-      if(slot!==row.slot)mutateState(s=>{s.mercoxit[key].slot=slot;});
-    }
-    return build(template,'sov_prospecting',system,slot,now,marked,{rotationIndex:rotation, label:'Enormous Mercoxit Deposit',tags:['prospecting','mercoxit'],siteLifetimeMinutes:525600});
-  } catch(e) { warn(`Mercoxit definition skipped: ${e.message}`); return null; }
+    const rotation=active?Number(active.metadata?.rotationIndex||0):Math.max(nativeRotation,row.rotation);
+    if(active) {const slot=Number(active.metadata?.slotIndex); if(!Number.isInteger(slot)||claimed.has(slot))return null;claimed.add(slot);return {slot,rotation};}
+    const reserved=new Set([...claimed,...Object.entries(loadState().mercoxit||{}).filter(([k])=>k!==key&&k.startsWith(`${system}:`)).map(([,v])=>v.slot)]);
+    const slot=logicalReady()?selectFreeSlot({rows,system,preferred:nativeSlot,first:100,last:499,rotation,claimed:reserved,siteID,placement}):nativeSlot;
+    if(slot===null||claimed.has(slot))return null;
+    claimed.add(slot);
+    if(slot!==row.slot)mutateState(s=>{s.mercoxit[key].slot=slot;});
+    return {slot,rotation};
+  } catch(e) { warn(`Mercoxit planning failed: ${e.message}`); return null; }
 };
 function mercoxitChange(change,site) {
-  if (!config.mercoxit) return;
   const key=mercoxitKey(sovHubOf(site)), now=Date.now();
   if (change.changeType==='created') {
     const row=loadState().mercoxit?.[key];
     if (!row || row.lastInstance===site.instanceID) return;
     mutateState(s=>{const r=s.mercoxit[key]; r.ready=Math.max(0,r.ready-1); r.lastInstance=site.instanceID; r.rotation=Number(site.metadata?.rotationIndex||0); mercoxitAdvance(r,now,true);});
+    if (observing()) observe("mercoxit.consumed", {key,instanceID:site.instanceID,before:row,after:loadState().mercoxit[key]});
     mercoxitWake(key,loadState().mercoxit[key].deadline);
-    if(verbose){const reserves=loadState().mercoxit[key].ready;diagnostics.mark('mercoxit',Number.isSafeInteger(reserves)&&reserves>=0&&reserves<=config.mercoxitMax?null:false,'Native Mercoxit created; reserve capacity checked; timing pending');log(`Mercoxit spawned in ${site.solarSystemID}; reserves ${reserves}.`);}
+    if(verbose){const reserves=loadState().mercoxit[key].ready;log(`Mercoxit spawned in ${site.solarSystemID}; reserves ${reserves}.`);}
   } else if (change.changeType==='updated' && change.after?.lifecycleState==='completed' && change.before?.lifecycleState!=='completed' && change.after.lifecycleReason==='depleted') {
+    const before = observing() ? loadState().mercoxit?.[key] : null;
     mutateState(s=>{const r=s.mercoxit?.[key]; if(!r)return; r.rotation++; mercoxitAdvance(r,now,false);});
+    if (observing()) observe("mercoxit.depleted", {key,instanceID:site.instanceID,before,after:loadState().mercoxit?.[key]});
     mercoxitWake(key,now);
+    if (logicalReady()) requestReplacementReconcile(site);
   } else if (change.changeType==='removed') {
     mercoxitWake(key,now);
   }
@@ -889,18 +854,21 @@ function patchMercoxit(source) {
   const start=source.indexOf('function buildProspectingDefinitionsForSystem('),end=source.indexOf('\nfunction listSovereigntySourceSystemIDs()',start);
   if(start<0||end<0)throw new Error('Mercoxit definition anchor missing');
   let section=source.slice(start,end);
-  const a='  for (const upgrade of upgrades) {';
-  if(section.split(a).length!==2)throw new Error('Mercoxit upgrade anchor mismatch');
-  section=section.replace(a,a+`
-    if (upgrade.tier === 3 && globalThis.__nullsecUpgrades.mercoxitEnabled()) {
-      const hub = {provider:"sov_hub",upgradeCategory:"prospecting",mineral:upgrade.mineral,upgradeTier:upgrade.tier,upgradeTypeID:toInt(upgrade.upgrade && upgrade.upgrade.typeID,0)||null,upgradeName:normalizeText(upgrade.upgrade && upgrade.upgrade.name,""),sourceSystemID:systemID,sourceHubID:normalizedContext.sovereignty.hubID,targetSystemID:systemID,jumpsFromSource:0,sourceRefs:["ccpSovHub","ccpEquinoxSovUpdates"]};
-      const mercoxit=globalThis.__nullsecUpgrades.mercoxitDefinition(hub,nowMs,buildSovGuaranteedDefinition,dungeonAuthority.listTemplatesByFamily("ore").find(t=>t.templateID==="client-dungeon:12986"));
-      if(mercoxit) definitions.push(mercoxit);
-    }`);
+  const loop='    for (const entry of upgrade.rule.mercoxit) {';
+  const offset=section.indexOf(loop);
+  if(offset<0||section.split(loop).length!==2)throw new Error('Native Mercoxit slot anchor unavailable');
+  if(!section.includes("const nullsecClaimedSlots = new Set();")) section=section.replace("  const definitions = [];", "  const definitions = [];\n  const nullsecClaimedSlots = new Set();");
+  let native=section.slice(section.indexOf(loop));
+  const anchor='      const definition = buildSovGuaranteedDefinition(';
+  if(native.split(anchor).length!==2)throw new Error('Native Mercoxit builder anchor unavailable');
+  native=native.replace(anchor,`      const plan = globalThis.__nullsecUpgrades.planNativeMercoxit(sovHub,nowMs,slotIndex,rotationIndex,nullsecClaimedSlots,buildUniverseSiteID,buildUniverseSitePlacement);
+      if (!plan) continue;
+${anchor}`).replace('        slotIndex,\n        nowMs,','        plan.slot,\n        nowMs,').replace('          rotationIndex,\n          policyKey:', '          rotationIndex: plan.rotation,\n          policyKey:');
+  section=section.slice(0,section.indexOf(loop))+native;
   source=source.slice(0,start)+section+source.slice(end);
-  const b='  const spawnFamilyKey = normalizeLowerText(\n    instance && instance.metadata && instance.metadata.spawnFamilyKey,';
+  const b='function buildSovereigntyRotationDefinitionFromInstance(\n  instance,\n  nowMs = Date.now(),\n  options = {},\n) {';
   if(source.split(b).length!==2)throw new Error('Mercoxit rotation anchor unavailable');
-  return source.replace(b,'  if (instance?.metadata?.sovHub?.nullsecMercoxit === true) return null;\n'+b);
+  return source.replace(b,b+'\n  if (globalThis.__nullsecUpgrades.suppressMercoxitRotation(instance)) return null;');
 }
 
 function scheduleCooldown(key, deadline) { setDeadline('cooldown',key,deadline); }
@@ -918,23 +886,27 @@ function activeEscalations(runtime, systemID) {
 }
 function enqueueRoll(parent) {
   const tier = parent.siteOrigin === ESCALATION_ORIGIN ? 3 : prospectingTier(parent);
-  const chance = Math.min(100, chanceForTier(tier) + indexBenefits.escalationBonus(parent.solarSystemID));
-  if (verbose) diagnostics.mark("indexEscalation", Number.isFinite(chance)&&chance>=0&&chance<=100?null:false,"Effective probability arithmetic checked");
+  const baseChance = chanceForTier(tier), indexBonus = indexBenefits.escalationBonus(parent.solarSystemID);
+  const chance = Math.min(100, baseChance + indexBonus);
+
   const id = Number(parent.instanceID);
   const runtime = getDungeonRuntime();
   if (!config.escalations || !id || parent.spawnState?.nullsecEscalationRolled) return;
   // Persist the decision with the queue before marking the parent. A queued parent ID is idempotent.
-  let roll;
+  let roll, fresh = false;
+  const queueBefore = observing() ? Number(loadState().queue[parent.solarSystemID])||0 : 0;
   mutateState(state => {
     state.rolls ||= {};
     if (Object.hasOwn(state.rolls, id)) { roll = state.rolls[id]; return; }
+    fresh = true;
     roll = Math.random() * 100;
     state.rolls[id] = roll;
     if (roll < chance) state.queue[parent.solarSystemID] = (state.queue[parent.solarSystemID] || 0) + 1;
   });
   runtime.mergeSpawnState(id, { nullsecEscalationRolled: true, nullsecEscalationRolledAtMs: Date.now() }, { durable: true });
   mutateState(state => { delete state.rolls[id]; });
-  if (verbose) diagnostics.mark("escalations", Number.isFinite(roll)&&roll>=0&&roll<100?null:false,"Depletion roll persisted and parent marked; successful creation awaiting evidence");
+
+  if (observing()) observe("escalation.roll", {parentInstanceID:id,systemID:parent.solarSystemID,tier,chained:parent.siteOrigin===ESCALATION_ORIGIN,baseChance,indexBonus,effectiveChance:chance,roll,fresh,won:fresh?roll<chance:null,queueBefore,queueAfter:Number(loadState().queue[parent.solarSystemID])||0});
   if (verbose) log(`Site ${id} depleted: escalation roll ${roll.toFixed(2)} / ${chance}%.`);
 }
 const pendingDrains = new Set();
@@ -952,8 +924,9 @@ function requestDrain(systemID) {
         try {
           const created = spawnEscalation({ instanceID: 0, solarSystemID: systemID, siteOrigin: 'sov_hub', spawnState: { sovHub: { upgradeCategory: 'prospecting', upgradeTier: 3 } } });
           if (!created?.instanceID) throw new Error('escalation creation returned no instance');
-          if(verbose){const stored=runtime.getInstance(created.instanceID);diagnostics.mark('escalations',stored?.siteOrigin===ESCALATION_ORIGIN&&activeEscalations(runtime,systemID).length<=2?null:false,'Queued site created and read back; persistence across restart pending');log(`Queued escalation spawned as ${created.instanceID}.`);}
-        } catch(error) { mutateState(state => { state.queue[systemID] = (state.queue[systemID] || 0) + 1; }); throw error; }
+          if (observing()) observe("escalation.queueConsumed", {systemID,instanceID:created.instanceID,queueAfter:Number(loadState().queue[systemID])||0,activeCount:activeEscalations(runtime,systemID).length});
+          if(verbose){ log(`Queued escalation spawned as ${created.instanceID}.`);}
+        } catch(error) { mutateState(state => { state.queue[systemID] = (state.queue[systemID] || 0) + 1; }); if (observing()) observe("escalation.queueRestored", {systemID,queueAfter:Number(loadState().queue[systemID])||0,error:String(error?.message||error)}); throw error; }
       }
     } catch (error) { warn(`Escalation queue drain failed: ${error.message}`); }
   });
@@ -1011,20 +984,14 @@ function buildEscalationSite(dungeonRuntime, universeRuntime, parent, now, chara
   const identity = resolveEscalationIdentity(universeRuntime);
   const template = identity.reference;
   const systemID = toInt(parent.solarSystemID, 0);
-  const used = new Set();
-  for (const instance of dungeonRuntime.listInstancesBySystem(systemID, { full: true })) {
-    const siteID = toInt(instance && instance.metadata && instance.metadata.siteID, 0);
-    if (siteID > 0 && instance.metadata && instance.metadata.nullsecEscalation === true) used.add(siteID);
-  }
-  let slot = -1;
-  let siteID = 0;
-  for (let candidate = ESCALATION_SLOT_FIRST; candidate <= ESCALATION_SLOT_LAST; candidate += 1) {
-    const id = universeHelpers(universeRuntime).buildUniverseSiteID("sov_prospecting", systemID, candidate);
-    if (id > 0 && !used.has(id)) { slot = candidate; siteID = id; break; }
-  }
-  if (slot < 0) throw new Error("no free escalation slot in this system");
-
-  const placement = universeHelpers(universeRuntime).buildUniverseSitePlacement(systemID, "sov_prospecting", slot, 0);
+  const helpers = universeHelpers(universeRuntime);
+  const rows = dungeonRuntime.listInstancesBySystem(systemID, { full: true });
+  const slot = selectFreeSlot({ rows, system: systemID, preferred: ESCALATION_SLOT_FIRST,
+    first: ESCALATION_SLOT_FIRST, last: ESCALATION_SLOT_LAST, rotation: 0,
+    claimed: new Set(), siteID: helpers.buildUniverseSiteID, placement: helpers.buildUniverseSitePlacement });
+  if (slot === null) throw new Error("no clear escalation replacement slot in this system");
+  const siteID = helpers.buildUniverseSiteID("sov_prospecting", systemID, slot);
+  const placement = helpers.buildUniverseSitePlacement(systemID, "sov_prospecting", slot, 0);
   const providerID = "sceneAnomalySite";
   const clone = (value) => JSON.parse(JSON.stringify(value === undefined ? null : value));
   const label = String(template.resolvedName || template.title || "Interstitial Ore Deposit");
@@ -1040,7 +1007,7 @@ function buildEscalationSite(dungeonRuntime, universeRuntime, parent, now, chara
     spawnFamilyKey: ESCALATION_FAMILY,
     label,
     lifetimeMs: ESCALATION_LIFETIME_MS,
-    populationHints: withTopGradeOre(template.populationHints),
+    populationHints: withEscalationScenery(withTopGradeOre(template.populationHints)),
     ...anchor,
     nullsecEscalation: {
       tier: prospectingTier(parent) || 3,
@@ -1139,6 +1106,7 @@ function makeInstanceListener(dungeonRuntime, getUniverseRuntime) {
     try {
       const instance = change?.after || change?.before;
       if (!instance) return;
+      if (observing() && (isProspectingSite(instance)||isMercoxitSite(instance)||instance.siteOrigin===ESCALATION_ORIGIN)) observe("site.lifecycle", {instanceID:instance.instanceID,systemID:instance.solarSystemID,origin:instance.siteOrigin,hub:sovHubOf(instance),changeType:change.changeType,before:change.before?.lifecycleState,after:change.after?.lifecycleState,reason:instance.lifecycleReason,timers:instance.timers,siteID:instance.metadata?.siteID});
       if (isMercoxitSite(instance)) { mercoxitChange(change,instance); return; }
       const isEsc = instance.siteOrigin === ESCALATION_ORIGIN;
       const isSov = isProspectingSite(instance);
@@ -1146,19 +1114,8 @@ function makeInstanceListener(dungeonRuntime, getUniverseRuntime) {
       if (change.changeType === "created" && isSov) {
         const key = upgradeKey(instance);
         const due = key ? Number(loadState().cooldowns[key])||0 : 0;
+        if (observing()) observe("respawn.created", {key,instanceID:instance.instanceID,systemID:instance.solarSystemID,deadline:due,createdAtMs:instance.timers?.createdAtMs,position:instance.position});
         if (key && due && due <= Date.now()) mutateState(state => { delete state.cooldowns[key]; });
-        if (verbose) {
-          const label=String(instance.metadata?.label||'').toLowerCase(), tier=prospectingTier(instance);
-          if(config.strictMiningSiteSize)diagnostics.mark('strictSize', tier===1?label.startsWith('small '):tier===3?label.startsWith('large '):! /^(small|large|enormous) /.test(label), 'Native created anomaly label checked');
-          const last=key&&loadState().rotations?.[key];
-          if(due && last){
-            const previous=dungeonRuntime.getInstance(last.lastInstance);
-            const distinct=!previous || (previous.metadata?.siteID!==instance.metadata?.siteID && positionClear(instance.position,[previous]));
-            const timed=Date.now()>=due;
-            diagnostics.mark('respawn',distinct&&timed,'Replacement identity and minimum cooldown checked; physical evacuation handled by native runtime');
-            if(config.instantRespawn)diagnostics.mark('instantRespawn',distinct&&timed?null:false,'Replacement created; exact latency and occupied-grid retention require live evidence');
-          }else diagnostics.mark('respawn',null,'Native creation observed; no depletion deadline available');
-        }
         if (verbose) log(`Array ${prospectingTier(instance)} site ${instance.instanceID} spawned in ${instance.solarSystemID}.`);
       }
       if (isSov && change.changeType === "removed" && managedDepleted(instance)) requestReplacementReconcile(instance);
@@ -1168,6 +1125,7 @@ function makeInstanceListener(dungeonRuntime, getUniverseRuntime) {
       if (isSov) {
         const deadline = Number(change.after.timers?.completedAtMs || Date.now()) + internals.respawnDelay(change.after, 0);
         recordCooldown(change.after, deadline);
+        if (observing()) observe("respawn.deadline", {key:upgradeKey(change.after),instanceID:instance.instanceID,systemID:instance.solarSystemID,completedAtMs:change.after.timers?.completedAtMs,deadline,delayMs:internals.respawnDelay(change.after,0)});
       }
       if (config.escalations) {
         enqueueRoll(change.after);
@@ -1262,7 +1220,8 @@ function tellSession(session, message) {
   try {
     const chatHub = require(path.join(SERVER_SERVICES, "chat", "chatHub"));
     chatHub.sendSystemMessage(session, message);
-  } catch (_) { /* the log line still has it */ }
+    return true;
+  } catch (_) { return false; }
 }
 
 function clearCooldownsFor(systemID) {
@@ -1274,6 +1233,21 @@ function clearCooldownsFor(systemID) {
 function nukeMiningSites(session, scope) {
   const dungeonRuntime = getDungeonRuntime();
   const universeRuntime = getUniverseRuntime();
+  if (scope === "escalation") {
+    const systemID = resolveSessionSystemID(session);
+    if (systemID <= 0) throw new Error("you must be in a solar system (undock first)");
+    const sites = dungeonRuntime.listInstancesBySystem(systemID,{full:true}).filter(site=>site.siteOrigin===ESCALATION_ORIGIN);
+    const ids = sites.map(site=>site.instanceID);
+    mutateState(state=>{
+      delete state.queue[systemID];
+      for(const id of Object.keys(state.rolls||{})) {
+        const parent=dungeonRuntime.getInstance(Number(id));
+        if(parent?.solarSystemID===systemID) delete state.rolls[id];
+      }
+    });
+    const removed = ids.length ? toInt(dungeonRuntime.purgeInstances(ids,{source:"nukeminingsites-escalation"}).removedCount,0):0;
+    return `Removed ${removed} local mining escalations and cleared the local escalation queue.`;
+  }
   if (scope === "local") {
     const systemID = resolveSessionSystemID(session);
     if (systemID <= 0) throw new Error("you must be in a solar system (undock first)");
@@ -1305,6 +1279,7 @@ function nukeMiningSites(session, scope) {
     if (index < systemIDs.length) { setImmediate(step); return; }
     const done = `Nuke finished: removed ${removed} mining sites, ${created} respawned across ${systemIDs.length} systems` +
       `${failed ? ` (${failed} systems failed, see the server console)` : ""}.`;
+    if (observing()) observe("command.nukeCompleted",{scope:"all",removed,created,failed,systems:systemIDs.length});
     log(done);
     tellSession(session, done);
   };
@@ -1313,97 +1288,6 @@ function nukeMiningSites(session, scope) {
     "you will get a message when it is done.";
 }
 
-// A forced check also inspects whether the relevant *live* hook is attached.
-// It never calls native mutations or loads new world data to establish readiness.
-function debugHookReadiness(key) {
-  if(!diagnosticOwner())return {status:'Not ready',detail:'Diagnostics disabled'};
-  const flag=k=>debugNativeHooks?.get(k)===true;
-  const result=(ok,detail)=>({status:ok?'Ready':'Not ready',detail});
-  const lifecycle=logicalReady()&&flag('replacement')&&flag('visibility')&&listenerHooked&&!!dungeonRuntimeModule&&!!universeRuntimeModule;
-  switch(key){
-    case 'escalations':return result(listenerHooked&&!!dungeonRuntimeModule&&!!universeRuntimeModule&&explorationHooked,'Depletion listener, dungeon runtimes and Journal hook');
-    case 'oreScaling':return result(!config.anyMultiplier||flag('oreScaling'),config.anyMultiplier?'Live quantity transform':'All multipliers are 1; native quantities retained');
-    case 'strictSize':return result(flag('strictSize'),'Live strict selector transform');
-    case 'tierDistribution':case 'arrayDistribution':case 'tierRandomness':return result(flag('tierDistribution')&&typeof internals.itemByTypeID==='function','Live ore-type transform and native item-volume lookup');
-    case 'initialSpawn':return result(flag('initialSpawn'),'Native first-spawn wait policy transform');
-    case 'respawn':case 'instantRespawn':return result(lifecycle,'Live replacement plan, scanner visibility and depletion listener');
-    case 'mercoxit':return result(lifecycle&&flag('mercoxit'),'Live Mercoxit definition and replacement hooks');
-    case 'planetaryResources':return result(flag('resources'),'Live local resource transform');
-    case 'industrialProgression':case 'industrialDecay':return result(industrialIndex.debugReady(key),'Live sovereignty, settlement timer and required ledger/shutdown hooks');
-    case 'indexPoints':case 'indexEscalation':case 'indexResources':return result(indexBenefits.debugReady()&&(key!=='indexResources'||flag('resources')),'Live sovereignty snapshot'+(key==='indexResources'?' and local resource transform':''));
-    case 'reset':return result(resetHooked&&!!dungeonRuntimeModule,'Live scoped startup reset hook');
-    case 'commands':return result(commandsHooked,'Live staff command dispatch hook');
-    case 'verbose':return result(!!diagnosticState,'World-owner diagnostics initialized');
-    default:return result(false,'Unknown feature');
-  }
-}
-
-function inspectLive(system,keys) {
-  if(!diagnosticOwner())return {};
-  const output={}, now=Date.now(), selected=new Set(keys);
-  const put=(key,ok,detail)=>{if(selected.has(key))output[key]={status:ok===null?'Pending':ok?'Passed':'Failed',detail,at:now,system};};
-  try {
-    const rows=dungeonRuntimeModule?.listInstancesBySystem(system)||[], active=rows.filter(r=>isProspectingSite(r)&&['active','seeded','paused'].includes(r.lifecycleState));
-    const journal=loadState(), prefix=system+':';
-    const deadlines=Object.entries(journal.cooldowns).filter(([k])=>k.startsWith(prefix));
-    const reserves=Object.entries(journal.mercoxit||{}).filter(([k])=>k.startsWith(prefix));
-    const liveMercoxit=rows.filter(r=>isMercoxitSite(r)&&['active','seeded','paused'].includes(r.lifecycleState));
-    put('respawn',deadlines.length?deadlines.every(([,v])=>Number.isFinite(v)&&v>=0):null,`${active.length} active; ${deadlines.length} cooldowns; ${deadlines.map(([k,v])=>k.split(':')[1]+': '+Math.max(0,Math.ceil((v-now)/1000))+'s').join(', ')}`);
-    put('instantRespawn',null,`${active.length} active; replacement latency requires a real depletion`);
-    put('initialSpawn',null,'Native gate '+(debugNativeHooks?.get('initialSpawn')?'installed':'not confirmed')+'; live new installation not observed');
-    put('mercoxit',reserves.length?reserves.every(([,r])=>Number.isSafeInteger(r.ready)&&r.ready>=0&&r.ready<=config.mercoxitMax):null,`${liveMercoxit.length} active; ${reserves.map(([k,r])=>k.split(':')[1]+': '+r.ready+'/'+config.mercoxitMax).join(', ')||'no reserve record'}`);
-    const sizes=active.map(r=>{const name=String(r.metadata?.label||r.spawnState?.label||'').toLowerCase(), tier=prospectingTier(r);return {name,tier,ok:tier===1?name.startsWith('small '):tier===3?name.startsWith('large '):tier===2&&!/^(small|large|enormous) /.test(name)&&!!name};});
-    put('strictSize',sizes.length?sizes.every(r=>r.ok):null,`${sizes.filter(r=>r.ok).length}/${sizes.length} existing Array sites match size (older retained sites may differ)`);
-    const escalations=rows.filter(r=>r.siteOrigin===ESCALATION_ORIGIN&&['active','seeded','paused'].includes(r.lifecycleState));
-    put('escalations',null,`${escalations.length} active incl. staff sites; ${Number(journal.queue[system])||0} queued; live roll evidence separate`);
-    if(['oreScaling','tierDistribution','arrayDistribution','tierRandomness'].some(k=>selected.has(k))){
-      let count=0,invalid=0,baseVolume=0,scaledVolume=0,gradeVolume=[0,0,0,0],remainingGrades=[0,0,0,0],eligible=0,liveCount=0,liveMismatch=0,gradeMismatch=0,gradeSites=0,limited=active.length>16;
-      const scene=require.cache[path.resolve(SERVER_SERVICES,'../space/runtime.js')]?.exports?.scenes?.get(system);
-      for(const summary of active.slice(0,16)){
-        const site=dungeonRuntimeModule.getInstance(summary.instanceID);if(!site)continue;
-        const hints=site.spawnState?.populationHints;if(!hints?.miningRocks||!internals.debugRockDescriptors)continue;
-        if(hints.miningRocks.length>5000||hints.miningRocks.reduce((n,r)=>n+Math.max(1,Number(r?.count)||1),0)>5000){limited=true;continue;}
-        const before=internals.debugRockDescriptors(site,hints,true), after=internals.debugRockDescriptors(site,hints,false);
-        if(before.length!==after.length){invalid++;continue;}
-        if(count+after.length>5000){limited=true;break;}
-        const siteGrades=[0,0,0,0];let siteEligible=0;
-        for(let i=0;i<after.length;i++){
-          if(count>=5000){limited=true;break;}
-          const b=before[i], a=after[i], mult=config.multipliers[prospectingTier(site)]||1, expected=mult===1?b.quantity:b.quantity>0?Math.min(Number.MAX_SAFE_INTEGER,Math.max(1,Math.round(b.quantity*mult))):b.quantity;
-          if(a.quantity!==expected)invalid++;
-          const volume=a.quantity*unitVolumeOf(a.oreTypeID);baseVolume+=b.quantity*unitVolumeOf(b.oreTypeID);scaledVolume+=volume;count++;
-          const family=ORE_FAMILY_BY_TYPE.get(a.oreTypeID);if(family){gradeVolume[family.indexOf(a.oreTypeID)]+=volume;siteGrades[family.indexOf(a.oreTypeID)]+=volume;siteEligible+=volume;eligible++;}
-          const entity=scene?.getEntityByID(a.entityID);if(entity?.dungeonSiteInstanceID===site.instanceID){liveCount++;if(Number(entity.miningOriginalQuantity)!==a.quantity||Number(entity.miningYieldTypeID)!==a.oreTypeID)liveMismatch++;const liveFamily=ORE_FAMILY_BY_TYPE.get(Number(entity.miningYieldTypeID));if(liveFamily)remainingGrades[liveFamily.indexOf(Number(entity.miningYieldTypeID))]+=Math.max(0,Number(entity.miningRemainingQuantity)||0)*unitVolumeOf(Number(entity.miningYieldTypeID));}
-        }
-        if(siteEligible>0 && config.tierMix){
-          const seed=`${site.instanceID||site.metadata?.siteID}:${site.timers?.createdAtMs||0}:${hints.miningRocks.length}`;let counter=0;
-          const target=mixFor(prospectingTier(site),()=>hashFraction(`${seed}:${counter++}`));
-          // Whole declared rows share one grade; a row's volume is the achievable rounding tolerance.
-          const largest=Math.max(0,...hints.miningRocks.map(r=>Math.max(1,Number(r?.count)||1)*Math.max(1,Number(r?.quantity??r?.remainingQuantity??r?.quantityPerRock)||1)*unitVolumeOf(Number(r?.typeID||r?.oreTypeID))*config.multipliers[prospectingTier(site)]));
-          if(target.some(t=>Math.abs(siteGrades[t.grade]-t.share*siteEligible)>largest+1))gradeMismatch++;
-          gradeSites++;
-        }
-      }
-      put('oreScaling' ,count?invalid===0&&liveMismatch===0:null,`${count} native descriptors: ${Math.round(baseVolume)} -> ${Math.round(scaledVolume)} m3; ${invalid} mismatch; ${liveCount} materialized checked (${liveMismatch} mismatch)${limited?' (bounded sample)':''}`);
-      const total=gradeVolume.reduce((a,b)=>a+b,0);const mix=total?gradeVolume.slice().reverse().map(v=>(100*v/total).toFixed(1)).join('/'):'n/a';
-      const remTotal=remainingGrades.reduce((a,b)=>a+b,0), rem=remTotal?remainingGrades.slice().reverse().map(v=>(100*v/remTotal).toFixed(1)).join('/'):'n/a';
-      for(const key of ['tierDistribution','arrayDistribution','tierRandomness'])put(key,gradeSites?gradeMismatch===0&&liveMismatch===0:null,`${gradeSites} sites, ${gradeMismatch} outside row-volume tolerance; generated IV/III/II/I % ${mix}; ${liveCount} live rocks, remaining % ${rem}${limited?' (bounded sample)':''}`);
-    }
-    if(selected.has('planetaryResources')||selected.has('indexResources')){
-      const r=internals.debugResourceSnapshot?.(system), idx=indexBenefits.debugSnapshot(system), n=config.indexResources?(idx?.cached||0):0;
-      const p=r&&Math.round(r.power*(1+n/100)), w=r&&Math.round(r.workforce*(1+n/100));
-      const ok=r? r.actual.power.localHarvest===p&&r.actual.workforce.localHarvest===w&&r.actual.workforce.available===Math.max(0,w+r.transfer):null;
-      for(const key of ['planetaryResources','indexResources'])put(key,ok,r?`Expected local ${p}/${w}; native ${r.actual.power.localHarvest}/${r.actual.workforce.localHarvest}; transfer ${r.transfer}; cached bonus ${n}%`:'No cached native hub resource snapshot');
-    }
-    const idx=indexBenefits.debugSnapshot(system);
-    put('indexPoints',idx?Number.isInteger(idx.live)&&idx.live===idx.industrial+idx.military+idx.strategic:null,idx?`Industrial ${idx.industrial}; military ${idx.military}; strategic ${idx.strategic}; live ${idx.live}; cached ${idx.cached}`:'No claimed system snapshot');
-    put('indexEscalation',idx&&idx.cached!==null?Number.isInteger(idx.cached)&&idx.cached>=0&&idx.cached<=15:null,idx?`Cached bonus ${idx.cached}; effective chances ${[1,2,3].map(t=>Math.min(100,chanceForTier(t)+idx.cached)).join('/')}%`:'No cached index snapshot');
-    const industrial=industrialIndex.debugSnapshot(system);
-    for(const key of ['industrialProgression','industrialDecay'])put(key,industrial?.saved?industrial.current===industrial.saved.points:null,industrial?`Native ${industrial.current}; journal ${industrial.saved?.points??'none'}; pending ${industrial.pending} m3`:'No claimed industrial index snapshot');
-  }catch(e){for(const key of keys)if(!output[key])put(key,null,'Read-only inspection unavailable: '+String(e.message||e).slice(0,120));}
-  for(const key of keys)if(!output[key])put(key,null,'No non-mutating live check available; forced and hook results are separate.');
-  return output;
-}
 function tryHandleDebugCommand(commandsDir, session, rawMessage, chatHub, options) {
   const text = String(rawMessage || "").trim();
   if (!text.startsWith("/")) return null;
@@ -1414,69 +1298,22 @@ function tryHandleDebugCommand(commandsDir, session, rawMessage, chatHub, option
     if(!diagnosticOwner() || !hasStaffDebugRole(session)) return {handled:true,returnValue:JSON.stringify({available:false,authorized:false})};
     try {
       const view=(parts[1]||'index').toLowerCase();
-      if (view === 'test') {
-        const d=activeDiagnostics();
-        const requested=parts[2] || 'all';
-        const enabled=d.snapshot().map(row=>row.key);
-        const keys=requested==='all'?enabled:enabled.filter(key=>key===requested);
-        if (!keys.length) return {handled:true,returnValue:JSON.stringify({authorized:true,available:true,features:d.snapshot(),message:'No matching enabled feature.'})};
-        const now=Date.now();
-        if(forcedJob) return {handled:true,returnValue:JSON.stringify({authorized:true,available:true,features:d.snapshot(),busy:true,message:'A test is already running.'})};
-        if(lastForcedTestAt && now-lastForcedTestAt<500) return {handled:true,returnValue:JSON.stringify({authorized:true,available:true,features:d.snapshot(),message:'Test recently completed; use Refresh or retry.'})};
-        const job={keys:keys.slice(),system:resolveSessionSystemID(session),start:now,done:0,passed:0};forcedJob=job;
-        const next=()=>{
-          try {
-          if(!diagnosticOwner()){forcedJob=null;return;}
-          const key=job.keys[job.done];
-          if(!key){lastForcedTestAt=Date.now();forcedJob=null;log(`Forced checks: ${job.passed}/${job.done} passed in ${lastForcedTestAt-job.start} ms.`);return;}
-          const started=Date.now();let result;
-          try{result=require('./forced-tests').run({loaderPath:__filename,serverServices:SERVER_SERVICES,rawConfig:debugStartupConfig||{},keys:[key]})[key];}catch(e){result={status:'Failed',detail:String(e.message||e).slice(0,200)};}
-          result ||= {status:'Failed',detail:'Test produced no result'};
-          d.recordTest(key,{...result,durationMs:Date.now()-started,hook:debugHookReadiness(key)},requested==='all');
-          if(result.status==='Passed')job.passed++;job.done++;
-          if(job.done===job.keys.length){const live=inspectLive(job.system,job.keys);for(const [k,v] of Object.entries(live))d.recordInspection(k,v);}
-          setImmediate(next).unref();
-          } catch(e){forcedJob=null;lastForcedTestAt=Date.now();warn(`Forced checks aborted: ${String(e.message||e).slice(0,200)}`);}
-        };
-        setImmediate(next).unref();
-        return {handled:true,returnValue:JSON.stringify({authorized:true,available:true,features:d.snapshot(),busy:true,message:'Tests queued. Refresh to view results.'})};
-      }
-      if(view==='inspect'&&!forcedJob){const d=activeDiagnostics(), keys=d.snapshot().map(r=>r.key);for(const [k,v] of Object.entries(inspectLive(resolveSessionSystemID(session),keys)))d.recordInspection(k,v);}
-      const payload=view==='menu' ? {available:true} : ['validation','inspect'].includes(view)
-        ? {available:true,features:diagnostics.snapshot(),busy:!!forcedJob,message:forcedJob?`Tests running: ${forcedJob.done}/${forcedJob.keys.length}`:undefined}
-        : {...industrialIndex.snapshot(resolveSessionSystemID(session)),progressionEnabled:config.indexProgression===true};
+      const payload=view==='menu' ? {available:true} : view==='index' ? {...nativeIndexSnapshot(resolveSessionSystemID(session),"industrial"),military:nativeIndexSnapshot(resolveSessionSystemID(session),"military")} : {available:false};
       return {handled:true,returnValue:JSON.stringify({...payload,authorized:true})};
     } catch (_) {return {handled:true,returnValue:JSON.stringify({available:false,authorized:true})};}
   }
   if (!config.commands) return null;
-  if (name !== DEBUG_COMMAND && name !== NUKE_COMMAND && !["nullsecstatus","nullsecdebug","nullsecvalidate","nullsecqueue"].includes(name)) return null;
+  if (name !== DEBUG_COMMAND && name !== NUKE_COMMAND) return null;
   const { handledResult } = require(path.join(commandsDir, "commandReplies"));
   const { hasStaffDebugRole } = require(path.join(commandsDir, "commandAccess"));
-  const reply = (message) => handledResult(chatHub, session, options, message);
+  const reply = (message) => { const result=handledResult(chatHub, session, options, message); if (observing()) observe("command.result", {command:name,scope:name===NUKE_COMMAND?(parts[1]||""):null,systemID:resolveSessionSystemID(session),message}); return result; };
   if (!hasStaffDebugRole(session)) return reply(`/${name} requires a staff/admin role.`);
   try {
-    if (verbose && (name===DEBUG_COMMAND || name===NUKE_COMMAND)) diagnostics.mark("commands",null,"Staff command authorization passed; execution awaiting result");
-    if (name.startsWith("nullsec") && !verbose) return reply("Diagnostics disabled (Verbose Logging OFF).");
-    if (name === "nullsecstatus") return reply(diagnostics.report());
-    if (name.startsWith("nullsec")) {
-      const id=resolveSessionSystemID(session);
-      if(!id) return reply("No current solar system.");
-      const state=loadState(), runtime=getDungeonRuntime();
-      const sites=runtime.listInstancesBySystem(id,{full:true});
-      const queue=state.queue[id]??0;
-      const mercoxit=Object.entries(state.mercoxit||{}).filter(([k])=>k.startsWith(id+":"));
-      const cooldowns=Object.entries(state.cooldowns).filter(([k])=>k.startsWith(id+":"));
-      const active=activeEscalations(runtime,id).length;
-      const queueOK=Number.isSafeInteger(queue)&&queue>=0&&mercoxit.every(([,r])=>Number.isSafeInteger(r.ready)&&r.ready>=0&&r.ready<=config.mercoxitMax+1&&Number.isFinite(r.deadline))&&cooldowns.every(([,v])=>Number.isFinite(v)&&v>=0);
-      const lines=[`System ${id}; active escalations ${active}; queued ${queue}`,`Mercoxit: ${JSON.stringify(mercoxit)}`,`Cooldown deadlines (epoch ms): ${JSON.stringify(cooldowns)}`,`Queue integrity: ${queueOK?"PASS":"FAIL"}; active limit may be exceeded by staff commands`];
-      if(name!=="nullsecqueue") {const points=indexBenefits.getIndexPoints(id), bonus=indexBenefits.escalationBonus(id);lines.push(`Live index points ${points}; cached escalation bonus ${bonus}; effective chances ${[1,2,3].map(t=>Math.min(100,chanceForTier(t)+bonus)).join(" / ")}%`, `Industrial journal: ${JSON.stringify(state.industrialIndex?.[id]||null)}`,`Owned sites: ${sites.filter(s=>isProspectingSite(s)||isMercoxitSite(s)).map(s=>s.instanceID+":"+s.lifecycleState).join(", ")}`);}
-      if(name==="nullsecvalidate") lines.push(diagnostics.report(),"Read-only snapshot; pending checks require gameplay evidence.");
-      return reply(lines.join("\n"));
-    }
-    if (name === DEBUG_COMMAND) { const result=forceEscalation(session); if(verbose)diagnostics.mark("commands",true,"Staff escalation command executed");return reply(result); }
+
+    if (name === DEBUG_COMMAND) { const result=forceEscalation(session); return reply(result); }
     const scope = (parts[1] || "").toLowerCase();
-    if (scope !== "local" && scope !== "all") {
-      return reply(`Usage: /${NUKE_COMMAND} local (this system only) or /${NUKE_COMMAND} all (the whole universe).`);
+    if (scope !== "local" && scope !== "all" && scope !== "escalation") {
+      return reply(`Usage: /${NUKE_COMMAND} local (this system only), all (the whole universe), or escalation (local escalations only).`);
     }
     return reply(nukeMiningSites(session, scope));
   } catch (error) {
@@ -1513,11 +1350,19 @@ function getUniverseRuntime() {
 }
 
 // Applies whichever of our hooks belong to this module. Safe to call twice.
-const industrialIndex = require("./industrial-index").create({config,loadState,mutateState,log,warn,diagnostics});
+// Read-only diagnostics; no custom activity observers or settlement timers.
+function nativeIndexSnapshot(id, kind) {
+  if (!diagnosticOwner()) return {available:false};
+  const sov=require(path.join(SERVER_SERVICES,'sovereignty','sovState.js'));
+  const {DEV_INDEX_LEVEL_WIDTH:width}=require(path.join(SERVER_SERVICES,'sovereignty','sovConstants.js'));
+  const system=sov.getSystemState(id);
+  if(!system?.allianceID || !system?.infrastructureHubID || !(width>0)) return {available:false};
+  const points=Number(system.devIndices?.[kind+'Points'])||0;
+  return {available:true,id,multiplier:kind==='military'?config.militaryMultiplier:config.indexMultiplier,current:points/width*100};
+}
 function hookLoadedModule(exported, filenameRaw) {
   if (!exported || !isWorldOwner()) return;
   const filename = normalizedPath(filenameRaw);
-  industrialIndex.attach(exported, filename);
   indexBenefits.attach(exported, filename);
 
   // The Journal's escalating-path list: a service class, not a plain object.
@@ -1583,10 +1428,7 @@ function hookLoadedModule(exported, filenameRaw) {
           for (const system of systems) for (const site of exported.listInstancesBySystem(system)) {
             if (site.siteOrigin === ESCALATION_ORIGIN || managedDepleted(site)) preserve.add(site.siteKey);
             const key = upgradeKey(site);
-            if (config.strictMiningSiteSize && key && ["active", "seeded", "paused"].includes(site.lifecycleState)) {
-              const desired = definitions.find(def => def.siteKey === site.siteKey && upgradeKey(def) === key);
-              if (desired && Number(sovHubOf(desired)?.sourceHubID) === Number(sovHubOf(site)?.sourceHubID) && Number(desired.metadata?.rotationIndex || 0) === Number(site.metadata?.rotationIndex || 0)) preserve.add(site.siteKey);
-            }
+
           }
           filtered = definitions.filter(site => {
             const key = upgradeKey(site);
@@ -1621,11 +1463,11 @@ function hookLoadedModule(exported, filenameRaw) {
             mutateState(state => { state.cooldowns = {}; });
             for (const key of deadlines.keys()) if(key.startsWith("cooldown:")) deadlines.delete(key); armDeadlines();
             resetOK = true;
-            if (verbose) diagnostics.mark("reset",true,"Reset removal and cooldown clearing completed");
+
             log(`Reset mining sites: removed ${removed} Prospecting Array sites.`);
-          } catch (error) { if (verbose) diagnostics.mark("reset",false,"Reset failed"); warn(`Reset incomplete: ${error.message}`); }
+          } catch (error) { warn(`Reset incomplete: ${error.message}`); }
         }
-        const finish = value => { if (resetOK) clearResetSwitch(); recoverPersistentWork(); return value; };
+        const finish = value => { if (resetOK) { const cleared=clearResetSwitch(); if (observing()) observe("reset.completed",{switchCleared:cleared}); } recoverPersistentWork(); return value; };
         const result = originalSweep.apply(this, args);
         return result && typeof result.then === "function" ? result.then(finish) : finish(result);
       };
@@ -1650,7 +1492,6 @@ function hookLoadedModule(exported, filenameRaw) {
 
 const WATCHED_SUFFIXES = [
   "/services/sovereignty/sovState.js",
-  "/services/mining/miningLedgerState.js",
   "/services/dungeon/dungeonRuntime.js",
   "/services/dungeon/dungeonUniverseRuntime.js",
   "/services/dungeon/dungeonExplorationMgrService.js",
@@ -1679,8 +1520,8 @@ if ((config.anyMultiplier || config.tierMix) &&
     "Mining site tier distribution are NOT active. Native depletion listening remains independent.");
 }
 
-if (config.strictMiningSiteSize && Object.keys(require.cache || {}).some(name => normalizedPath(name).endsWith("/services/dungeon/dungeonUniverseRuntime.js"))) {
-  warn("Strict mining site size cannot attach: universe runtime already compiled. Restart with the loader enabled before runtime initialization.");
+if ((config.indexMultiplier !== 1 || config.militaryMultiplier !== 1) && Object.keys(require.cache || {}).some(name => normalizedPath(name).endsWith('/services/sovereignty/sovIndexActivity.js'))) {
+  throw new Error('Nullsec index multipliers require the loader before native index activity initialization');
 }
 
 // Modules the server loaded before this loader ran are hooked from the cache.
@@ -1694,3 +1535,19 @@ for (const [filename, cached] of Object.entries(require.cache || {})) {
 
 if (config.reset) log("Reset mining sites is requested for this start.");
 if (isWorldOwner()) log("Loaded in world owner.");
+
+
+// Optional discovery contract. No validator dependency or runtime tests.
+Object.defineProperty(internals, "validator", { enumerable: false, value: Object.freeze({
+  metadata: Object.freeze(require("./mod-identity.json")),
+  subscribe: observation.subscribe,
+  snapshot(systemID) {
+    return structuredClone({
+      worldOwner: isWorldOwner(), config,
+      hooks: { listenerHooked, explorationHooked, resetHooked, commandsHooked,
+        logicalReady: logicalReady(), indexBenefitsReady: indexBenefits.debugReady() },
+      stateUnavailable, state: durableState,
+      index: Number.isSafeInteger(systemID) && systemID > 0 ? indexBenefits.debugSnapshot(systemID) : null
+    });
+  }
+}) });

@@ -1,3 +1,15 @@
+# Nullsec Upgrades v1.2.4
+
+- Updated for EveJS 261130.2.
+- Added independent Industrial and Military Index multipliers and Strategic Index 5 startup option.
+- Improved Mercoxit respawn and reserve queues.
+- Added escalation scenery, notifications and removal commands.
+- Improved site replacement and beacon despawning.
+- Removed redundant features now handled natively by EveJS.
+- Improved cross-mod compatibility and performance.
+- Added Mod Validator integration and hidden author metadata.
+- Streamlined debug logging.
+
 # Nullsec Upgrades 1.2.3
 - Promotes the 1.2.3 beta lineage to stable package metadata, for EveJS 261126.2 / Launcher 1.0.97. No balance changes or new gameplay features.
 - Removes unused declarations, moves worker exclusion before allocations, reuses normalized hook paths, avoids duplicate cache lookup and skips disabled diagnostic formatting. Consolidates industrial owner-key and decay condition calculations.

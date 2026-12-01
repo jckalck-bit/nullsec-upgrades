@@ -2,8 +2,8 @@
   "schemaVersion": 3,
   "id": "nullsec-upgrades",
   "displayName": "Nullsec Upgrades",
-  "version": "1.2.3",
-  "description": "Sovereignty mining upgrades, persistent respawn timers, mining escalations, and optional automatic planetary resources. For EveJS 261126.2 / Launcher 1.0.97.",
+  "version": "1.2.4",
+  "description": "Sovereignty mining upgrades, persistent respawn timers, mining escalations, and optional automatic planetary resources. For EveJS 261130.2 / Launcher 1.0.97.",
   "kind": "loader",
   "supportedBackends": [
     "native",
@@ -145,19 +145,6 @@
         "minimum": 0,
         "maximum": 99900,
         "step": 0.01
-      },
-      {
-        "id": "strictMiningSiteSize",
-        "label": "Strict mining site size",
-        "description": "Only spawn Small, Medium or Large sovereignty mining sites for Arrays 1, 2 or 3 respectively.",
-        "group": "Mining site size",
-        "type": "boolean",
-        "default": false,
-        "restart": "game_server",
-        "file": "options",
-        "key": [
-          "strictMiningSiteSize"
-        ]
       },
       {
         "id": "tierDistribution",
@@ -324,19 +311,6 @@
         "step": 0.01
       },
       {
-        "id": "mercoxitSites",
-        "label": "On/Off",
-        "type": "boolean",
-        "default": false,
-        "description": "Level 3 Arrays only. Reserve sites accumulate while mining; queued sites immediately replace depleted deposits. Timer pauses at maximum queue.",
-        "group": "Mercoxit sites",
-        "restart": "game_server",
-        "file": "options",
-        "key": [
-          "mercoxitSites"
-        ]
-      },
-      {
         "id": "mercoxitRespawnHours",
         "label": "Respawn timer (h)",
         "type": "integer",
@@ -367,25 +341,12 @@
         "step": 1
       },
       {
-        "id": "industrialIndexProgression",
-        "label": "On/Off",
-        "group": "Industrial index progression",
-        "type": "boolean",
-        "default": false,
-        "description": "Award industrial development points for player mining in claimed nullsec.",
-        "restart": "game_server",
-        "file": "options",
-        "key": [
-          "industrialIndexProgression"
-        ]
-      },
-      {
         "id": "industrialIndexMultiplier",
-        "label": "Progression multiplier",
-        "group": "Industrial index progression",
+        "label": "Industrial index multiplier",
+        "group": "Index progression",
         "type": "number",
         "default": 1,
-        "description": "Multiplier applied to mined volume.",
+        "description": "Multiplier on native index gain, in addition to the native global gain multiplier. Native decay unchanged.",
         "restart": "game_server",
         "file": "options",
         "key": [
@@ -396,38 +357,38 @@
         "step": 0.01
       },
       {
-        "id": "industrialIndexDecay",
-        "label": "On/Off",
-        "group": "Industrial index decay",
-        "type": "boolean",
-        "default": false,
-        "description": "Reduce accumulated industrial points over elapsed time.",
-        "restart": "game_server",
-        "file": "options",
-        "key": [
-          "industrialIndexDecay"
-        ]
-      },
-      {
-        "id": "industrialIndexDecayRate",
-        "label": "Decay rate (% per day)",
-        "group": "Industrial index decay",
+        "id": "militaryIndexMultiplier",
+        "label": "Military index multiplier",
+        "group": "Index progression",
         "type": "number",
         "default": 1,
-        "description": "Daily percentage loss: 0.20 means 0.20% per day; 1 means 1% per day.",
+        "description": "Multiplier on native index gain, in addition to the native global gain multiplier. Native decay unchanged.",
         "restart": "game_server",
         "file": "options",
         "key": [
-          "industrialIndexDecayRate"
+          "militaryIndexMultiplier"
         ],
         "minimum": 0,
         "maximum": 100,
         "step": 0.01
       },
       {
+        "id": "forceStrategicIndex",
+        "label": "Force Strategic Index 5",
+        "description": "At each server startup, set Strategic Index to level 5 in existing player-owned nullsec sovereignty. Adjusts recorded claim age to at least 100 days so the client also displays level 5.",
+        "group": "Strategic index",
+        "type": "boolean",
+        "default": false,
+        "restart": "game_server",
+        "file": "options",
+        "key": [
+          "forceStrategicIndex"
+        ]
+      },
+      {
         "id": "indexPoints",
         "label": "Index points",
-        "description": "Expose the combined sovereignty index levels (0–15) to other mods.",
+        "description": "Expose the combined sovereignty index levels (0\u201315) to other mods.",
         "group": "Sovereignty index benefits",
         "type": "boolean",
         "default": false,
@@ -505,7 +466,7 @@
       {
         "id": "verboseLogging",
         "label": "Verbose Logging",
-        "description": "Enable mod logs, passive diagnostic evidence, and staff-only on-demand feature tests. OFF disables diagnostics and hides the debug menu.",
+        "description": "Enable ordinary troubleshooting logs and the staff debug menu. OFF suppresses mod logging. Independent of Mod Validator.",
         "group": "General settings",
         "type": "boolean",
         "default": false,
@@ -528,5 +489,10 @@
     "channel": "stable",
     "tagPrefix": "v",
     "preserveFiles": []
+  },
+  "compatibility": {
+    "evejsVersions": [
+      "261130.2"
+    ]
   }
 }

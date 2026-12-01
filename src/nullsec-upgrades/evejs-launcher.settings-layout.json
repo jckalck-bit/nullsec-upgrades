@@ -34,17 +34,6 @@
       ]
     },
     {
-      "id": "size",
-      "title": {
-        "en": "Mining site size"
-      },
-      "rows": [
-        [
-          "strictMiningSiteSize"
-        ]
-      ]
-    },
-    {
       "id": "tier",
       "title": {
         "en": "Mining site tier distribution"
@@ -92,33 +81,31 @@
       },
       "rows": [
         [
-          "mercoxitSites",
           "mercoxitRespawnHours",
           "mercoxitMaxQueued"
         ]
       ]
     },
     {
-      "id": "industrialProgression",
+      "id": "indexProgression",
       "title": {
-        "en": "Industrial index progression"
+        "en": "Index progression"
       },
       "rows": [
         [
-          "industrialIndexProgression",
-          "industrialIndexMultiplier"
+          "industrialIndexMultiplier",
+          "militaryIndexMultiplier"
         ]
       ]
     },
     {
-      "id": "industrialDecay",
+      "id": "strategicIndex",
       "title": {
-        "en": "Industrial index decay"
+        "en": "Strategic index"
       },
       "rows": [
         [
-          "industrialIndexDecay",
-          "industrialIndexDecayRate"
+          "forceStrategicIndex"
         ]
       ]
     },

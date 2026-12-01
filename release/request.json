@@ -1,17 +1,18 @@
 {
-  "version": "1.2.3",
+  "version": "1.2.4",
   "files": {
-    "CHANGELOG.md": "abf52bdc7a6ae3b4294e35ce91f342e50ed0fc68fa16537ab9e2c486f2695ebe",
-    "README.md": "c8e95a8ff49d96ae20093306bf6f7368d63fa8c0ad86462c203092c4a10ffc88",
-    "client/menu.py": "260c6c16a9741e695091327492180a1865bcc1a5bb6afa8db26c3071194145c2",
-    "diagnostics.js": "2319f8e64ed52afa75768389e96e4c5af182628c574287dd320b20daabf63a35",
-    "evejs-launcher.mod.json": "a6cdcdea0c4d2153c5ae9070a959421f1a03d304bfced2c7f517c570637545c5",
-    "evejs-launcher.settings-layout.json": "d1e33555ded6bc3013d00ca65ddf6b8698337b4f1567db52b49d32f26b0ff008",
-    "forced-tests.js": "7d0450fad61a8a322f2b216143eb438a9f78692a22eb99e074727cd940560e22",
-    "index-benefits.js": "bbafe0a00ee7243db14840a87af65fbb73de4b399b442220cf2aa8b190a1ebfe",
-    "industrial-index.js": "ae51bfc381851cec5437a20e8cfec98caf8bcf760d4840affdd661a33c2b9089",
-    "loader.js.disabled": "2aa0227526df5dd58d8d042258cd8914abc59bd104ca59bc78570e7cb6fb4131"
+    "CHANGELOG.md": "b889cb606546db08076ba1e1a8602db26163b064bb4c7c8f5d0c2ad48e5eee38",
+    "README.md": "7fb2555acda3bdf91cafaf6b3a60d5b3bb1cacc04595d1eaca5717ffe6faa47a",
+    "client/menu.py": "7353e9149b54188a944da61415116411c447e64cdf4b6e40478dfd6a0a3912e0",
+    "evejs-launcher.mod.json": "b039ffd7831ef64b64a3dca68af75dc53632c38f8eb6136cf334cb65f5c7d955",
+    "evejs-launcher.settings-layout.json": "6dde14582b5f7f430fe78c087323023fc10979efbac2a19ff20d090bcc71a67a",
+    "index-benefits.js": "91992f6e55360285d24c2c9826434b1874512ca58f1c782d556222d022c524f3",
+    "loader.js.disabled": "bf662bfbbe40024807f4aebf1fa639fffabd712610996ef7a38db593c9dad8b6",
+    "mod-identity.json": "3320debb7fde4b78b5f33efb9c6b62109d147561d4f24f0beb3b6ad806258a2e",
+    "native-index-policy.js": "532f78cbc5d946128c69e2a4b2c45272239dfd45b78aae41d67d36decb9d318c",
+    "observation.js": "da66f2fe1b4b2cabcd35bc42de096e2d500a12fbbb9f1718b3f4c91b0f715ce5",
+    "strategic-index.js": "9cb9fcec71410876a4c1c77e251404467e77958630d4a6684d3afdfc9983d03c"
   },
-  "metadata_sha256": "1915a1ce75f39e2c7a103c452131db9dac90f68d51881a17270efd4b57052932",
-  "changelog_sha256": "abf52bdc7a6ae3b4294e35ce91f342e50ed0fc68fa16537ab9e2c486f2695ebe"
+  "metadata_sha256": "a38a695fa2c76e079cdbfc8f0c25959aa7ea8f918c2550e2968345fed4bf4164",
+  "changelog_sha256": "671aa5ccd2cf696a88f98ebf740556a2354feef6319f7ab38940f107fa0f2dec"
 }

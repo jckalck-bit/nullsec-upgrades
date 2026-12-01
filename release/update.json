@@ -1,6 +1,11 @@
 {
   "schemaVersion": 1,
   "id": "nullsec-upgrades",
-  "version": "1.2.3",
-  "asset": "nullsec-upgrades-1.2.3.zip"
+  "version": "1.2.4",
+  "asset": "nullsec-upgrades-1.2.4.zip",
+  "compatibility": {
+    "evejsVersions": [
+      "261130.2"
+    ]
+  }
 }
