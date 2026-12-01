@@ -3,9 +3,7 @@
   "id": "nullsec-upgrades",
   "version": "1.2.4",
   "asset": "nullsec-upgrades-1.2.4.zip",
-  "compatibility": {
-    "evejsVersions": [
-      "261130.2"
-    ]
-  }
+  "evejsVersions": [
+    "261130.2"
+  ]
 }

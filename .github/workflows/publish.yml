@@ -56,6 +56,28 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if python -c 'import json,sys; r=json.load(open("release/request.json")); sys.exit(0 if r.get("repairMetadataOnly") is True and r["version"]=="1.2.4" else 1)'; then
+            test "$VERSION" = "1.2.4"
+            gh release view "v$VERSION" --json isDraft,isPrerelease,assets > existing-release.json
+            python -c 'import json; r=json.load(open("existing-release.json")); assert not r["isDraft"] and not r["isPrerelease"]; assert "nullsec-upgrades-1.2.4.zip" in [a["name"] for a in r["assets"]]'
+            mkdir -p existing-release
+            gh release download "v$VERSION" --pattern "$ASSET" --dir existing-release
+            python - <<'PY'
+          import json, zipfile, hashlib
+          r=json.load(open('release/request.json'))
+          with zipfile.ZipFile('existing-release/nullsec-upgrades-1.2.4.zip') as z:
+              assert z.testzip() is None
+              prefix='nullsec-upgrades/'
+              files={n[len(prefix):]:hashlib.sha256(z.read(n)).hexdigest() for n in z.namelist() if not n.endswith('/') and n.startswith(prefix)}
+              assert files==r['files'], 'Published ZIP differs from approved source; refusing metadata repair'
+          m=json.load(open('release/update.json'))
+          assert m['evejsVersions']==['261130.2'] and 'compatibility' not in m
+          PY
+            gh release upload "v$VERSION" "${ASSET%.zip}.update.json" --clobber
+            gh release download "v$VERSION" --pattern "${ASSET%.zip}.update.json" --dir existing-release
+            cmp "${ASSET%.zip}.update.json" "existing-release/${ASSET%.zip}.update.json"
+            exit 0
+          fi
           if gh release view "v$VERSION" >/dev/null 2>&1; then
             echo "Release already exists; refusing overwrite"
             exit 1

@@ -13,6 +13,7 @@
     "observation.js": "da66f2fe1b4b2cabcd35bc42de096e2d500a12fbbb9f1718b3f4c91b0f715ce5",
     "strategic-index.js": "9cb9fcec71410876a4c1c77e251404467e77958630d4a6684d3afdfc9983d03c"
   },
-  "metadata_sha256": "a38a695fa2c76e079cdbfc8f0c25959aa7ea8f918c2550e2968345fed4bf4164",
-  "changelog_sha256": "671aa5ccd2cf696a88f98ebf740556a2354feef6319f7ab38940f107fa0f2dec"
+  "metadata_sha256": "d3f16b0342c18095134e16bc8c973604de5f2960c724c7330c7191485e8530ce",
+  "changelog_sha256": "671aa5ccd2cf696a88f98ebf740556a2354feef6319f7ab38940f107fa0f2dec",
+  "repairMetadataOnly": true
 }
